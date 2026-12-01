@@ -60,7 +60,6 @@ import { insertProcessedComputedProperties } from "../userEvents/clickhouse";
 import {
   createPeriods,
   getPeriodsByComputedPropertyId,
-  Period,
   PeriodByComputedPropertyId,
 } from "./periods";
 
@@ -4697,27 +4696,44 @@ export async function pruneComputedProperties({
     step: ComputedPropertyStepEnum.ComputeState,
   });
 
+  // The query only needs events since the oldest period among the computed
+  // properties it checks. Periods of deleted, paused or otherwise inactive
+  // computed properties stop advancing, so bounding by all of the workspace's
+  // periods would rescan the full event history on every run.
+  const queriedPeriodBounds: number[] = [];
+  function trackLowerBound(
+    nodes: PrunedComputedPropertyNode[],
+    periodBound: number,
+  ) {
+    if (nodes.some((node) => node.type === PrunedType.ComputedPropertyQuery)) {
+      queriedPeriodBounds.push(periodBound);
+    }
+  }
+
   const pendingSegments: PrunedComputedPropertyNode[] = segments.flatMap(
     (segment) => {
       const period = periodByComputedPropertyId.get({
         computedPropertyId: segment.id,
         version: segment.definitionUpdatedAt.toString(),
       });
+      const periodBound = period?.maxTo.getTime();
       const prunable = canPrune({
         definitionUpdatedAt: segment.definitionUpdatedAt,
         createdAt: segment.createdAt,
         now,
-        periodBound: period?.maxTo.getTime(),
+        periodBound,
       });
-      if (!prunable) {
+      if (!prunable || periodBound === undefined) {
         return [];
       }
 
-      return segmentNodeToPruned({
+      const nodes = segmentNodeToPruned({
         segment,
         node: segment.definition.entryNode,
         qb,
       });
+      trackLowerBound(nodes, periodBound);
+      return nodes;
     },
   );
 
@@ -4727,19 +4743,21 @@ export async function pruneComputedProperties({
         computedPropertyId: userProperty.id,
         version: userProperty.definitionUpdatedAt.toString(),
       });
+      const periodBound = period?.maxTo.getTime();
       const prunable = canPrune({
         definitionUpdatedAt: userProperty.definitionUpdatedAt,
         createdAt: userProperty.createdAt,
         now,
-        periodBound: period?.maxTo.getTime(),
+        periodBound,
       });
-      if (!prunable) {
+      if (!prunable || periodBound === undefined) {
         return [];
       }
       const nodes = userPropertyNodeToPruned({
         userProperty,
         qb,
       });
+      trackLowerBound(nodes, periodBound);
       return nodes;
     });
 
@@ -4770,19 +4788,8 @@ export async function pruneComputedProperties({
   if (computedPropertiesValues.length) {
     const computedPropertiesValuesQueryFragment =
       computedPropertiesValues.join(",");
-    let minPeriodBound: Period | null = null;
-
-    for (const period of periodByComputedPropertyId.getAll()) {
-      if (!minPeriodBound) {
-        minPeriodBound = period;
-        continue;
-      }
-      if (period.maxTo.getTime() < minPeriodBound.maxTo.getTime()) {
-        minPeriodBound = period;
-      }
-    }
-    const lowerBoundClause = minPeriodBound
-      ? `and processing_time >= toDateTime64(${minPeriodBound.maxTo.getTime() / 1000}, 3)`
+    const lowerBoundClause = queriedPeriodBounds.length
+      ? `and processing_time >= toDateTime64(${Math.min(...queriedPeriodBounds) / 1000}, 3)`
       : "";
 
     const query = `

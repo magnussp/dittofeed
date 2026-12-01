@@ -21,6 +21,7 @@ import {
   readUpdatedComputedPropertyState,
 } from "../../test/computeProperties";
 import { submitBatch, TestEvent } from "../../test/testEvents";
+import * as clickhouseModule from "../clickhouse";
 import {
   clickhouseClient,
   clickhouseDateToIso,
@@ -78,6 +79,7 @@ import {
 import { getUsers } from "../users";
 import type { ComputePropertiesArgs } from "./computePropertiesIncremental";
 import {
+  pruneComputedProperties,
   segmentNodeStateId,
   userPropertyStateId,
 } from "./computePropertiesIncremental";
@@ -9423,6 +9425,88 @@ describe("computeProperties", () => {
         default:
           assertUnreachable(step);
       }
+    }
+  });
+});
+
+describe("pruneComputedProperties", () => {
+  it("bounds the prune query by the periods of the computed properties it checks", async () => {
+    const now = Date.now();
+    const [workspace] = await db()
+      .insert(schema.workspace)
+      .values({
+        id: randomUUID(),
+        name: randomUUID(),
+        updatedAt: new Date(now),
+        createdAt: new Date(now),
+      })
+      .returning();
+    if (!workspace) {
+      throw new Error("could not create workspace");
+    }
+    const workspaceId = workspace.id;
+
+    const {
+      userProperties: [userProperty],
+    } = await upsertComputedProperties({
+      workspaceId,
+      userProperties: [
+        {
+          name: "email",
+          definition: {
+            type: UserPropertyDefinitionType.Trait,
+            path: "email",
+          },
+        },
+      ],
+      segments: [],
+      subscriptionGroups: [],
+      now: now - 10 * 60 * 1000,
+    });
+    if (!userProperty) {
+      throw new Error("could not create user property");
+    }
+
+    const activePeriodTo = now - 60 * 1000;
+    await db()
+      .insert(schema.computedPropertyPeriod)
+      .values([
+        {
+          workspaceId,
+          type: "UserProperty",
+          computedPropertyId: userProperty.id,
+          version: userProperty.definitionUpdatedAt.toString(),
+          to: new Date(activePeriodTo),
+          step: ComputedPropertyStepEnum.ComputeState,
+        },
+        // a deleted user property, whose periods no longer advance
+        {
+          workspaceId,
+          type: "UserProperty",
+          computedPropertyId: randomUUID(),
+          version: "1",
+          to: new Date(now - 90 * 24 * 60 * 60 * 1000),
+          step: ComputedPropertyStepEnum.ComputeState,
+        },
+      ]);
+
+    const querySpy = jest.spyOn(clickhouseModule, "query");
+    try {
+      await pruneComputedProperties({
+        workspaceId,
+        segments: [],
+        userProperties: [userProperty],
+        now,
+      });
+      const pruneQuery = querySpy.mock.calls
+        .map(([params]) => params.query)
+        .find((q) => q.includes("from user_events_v2"));
+
+      expect(pruneQuery).toContain(
+        `processing_time >= toDateTime64(${activePeriodTo / 1000}, 3)`,
+      );
+    } finally {
+      querySpy.mockRestore();
     }
   });
 });
