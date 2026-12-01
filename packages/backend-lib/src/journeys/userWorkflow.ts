@@ -210,15 +210,24 @@ export async function userJourneyWorkflow(
     startToCloseTimeout: "1 minutes",
   });
 
+  // Workflows started before the config activity was introduced have no
+  // record of it in their history, so they must skip it on replay and keep the
+  // retry limits that were hardcoded at the time.
   const {
     waitForComputePropertiesMaxAttempts,
     defaultUserJourneyMaxAttempts,
     defaultGetSegmentAndEventDetailsMaxAttempts,
-  } = await config([
-    "waitForComputePropertiesMaxAttempts",
-    "defaultUserJourneyMaxAttempts",
-    "defaultGetSegmentAndEventDetailsMaxAttempts",
-  ]);
+  } = wf.patched("journey-config-activity")
+    ? await config([
+        "waitForComputePropertiesMaxAttempts",
+        "defaultUserJourneyMaxAttempts",
+        "defaultGetSegmentAndEventDetailsMaxAttempts",
+      ])
+    : {
+        waitForComputePropertiesMaxAttempts: 3,
+        defaultUserJourneyMaxAttempts: undefined,
+        defaultGetSegmentAndEventDetailsMaxAttempts: 10,
+      };
 
   const {
     onNodeProcessedV2,
