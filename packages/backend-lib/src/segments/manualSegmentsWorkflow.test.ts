@@ -262,5 +262,98 @@ describe("ManualSegmentsWorkflow", () => {
       );
       expect(users3).toHaveLength(0);
     });
+
+    it("should not depend on the compute properties queue workflow when global computed properties are disabled", async () => {
+      // Deliberately no startQueueWorkflow: per-workspace compute properties
+      // deployments never run the queue workflow.
+      const now = await testEnv.currentTimeMs();
+      const manualSegmentNode: ManualSegmentNode = {
+        id: "1",
+        type: SegmentNodeType.Manual,
+        version: getNewManualSegmentVersion(now),
+      };
+      const segmentId = randomUUID();
+      unwrap(
+        await insert({
+          table: schema.segment,
+          values: {
+            id: segmentId,
+            workspaceId: workspace.id,
+            name: randomUUID(),
+            definition: {
+              entryNode: manualSegmentNode,
+              nodes: [],
+            } satisfies SegmentDefinition,
+          },
+        }),
+      );
+
+      const appendHandle = await testEnv.client.workflow.signalWithStart(
+        manualSegmentWorkflow,
+        {
+          workflowId: "workflow-without-queue",
+          taskQueue: "default",
+          signal: enqueueManualSegmentOperation,
+          args: [
+            {
+              workspaceId: workspace.id,
+              segmentId,
+            },
+          ],
+          signalArgs: [
+            {
+              type: ManualSegmentOperationTypeEnum.Append,
+              userIds: ["1", "2", "3"],
+            },
+          ],
+        },
+      );
+      await appendHandle.result();
+
+      const { users } = unwrap(
+        await getUsers({
+          workspaceId: workspace.id,
+          segmentFilter: [segmentId],
+        }),
+      );
+      expect(users).toHaveLength(3);
+      expect(users).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "1" }),
+          expect.objectContaining({ id: "2" }),
+          expect.objectContaining({ id: "3" }),
+        ]),
+      );
+
+      const replaceHandle = await testEnv.client.workflow.signalWithStart(
+        manualSegmentWorkflow,
+        {
+          workflowId: "workflow-without-queue",
+          taskQueue: "default",
+          signal: enqueueManualSegmentOperation,
+          args: [
+            {
+              workspaceId: workspace.id,
+              segmentId,
+            },
+          ],
+          signalArgs: [
+            {
+              type: ManualSegmentOperationTypeEnum.Replace,
+              userIds: ["4"],
+            },
+          ],
+        },
+      );
+      await replaceHandle.result();
+
+      const { users: replacedUsers } = unwrap(
+        await getUsers({
+          workspaceId: workspace.id,
+          segmentFilter: [segmentId],
+        }),
+      );
+      expect(replacedUsers).toEqual([expect.objectContaining({ id: "4" })]);
+    });
   });
 });

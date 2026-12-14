@@ -27,10 +27,14 @@ import {
   query as chQuery,
   streamClickhouseQuery,
 } from "./clickhouse";
-import { enqueueRecompute } from "./computedProperties/computePropertiesWorkflow/lifecycle";
+import {
+  enqueueRecompute,
+  signalComputePropertiesEarly,
+} from "./computedProperties/computePropertiesWorkflow/lifecycle";
 import { QUEUE_ITEM_PRIORITIES } from "./constants";
 import { Db, db, insert, QueryError, queryResult } from "./db";
 import * as schema from "./db/schema";
+import { getFeature } from "./features";
 import {
   segmentUpdateSignal,
   userJourneyWorkflow,
@@ -53,6 +57,7 @@ import {
   DeleteMessageTemplateRequest,
   EmailStats,
   EnrichedJourney,
+  FeatureNamesEnum,
   HasStartedJourneyResource,
   InternalEventType,
   Journey,
@@ -1233,16 +1238,26 @@ export async function upsertJourney(
   }
 
   if (txResult.value.isNewlyRunningWithManualEntry) {
-    await enqueueRecompute({
-      items: [
-        {
-          type: WorkspaceQueueItemType.Journey,
-          workspaceId,
-          id: journey.id,
-          priority: QUEUE_ITEM_PRIORITIES.Explicit,
-        },
-      ],
+    // The queue workflow only exists when global computed properties are
+    // enabled. Otherwise wake the per-workspace workflow instead.
+    const useGlobal = await getFeature({
+      workspaceId,
+      name: FeatureNamesEnum.ComputePropertiesGlobal,
     });
+    if (useGlobal) {
+      await enqueueRecompute({
+        items: [
+          {
+            type: WorkspaceQueueItemType.Journey,
+            workspaceId,
+            id: journey.id,
+            priority: QUEUE_ITEM_PRIORITIES.Explicit,
+          },
+        ],
+      });
+    } else {
+      await signalComputePropertiesEarly({ workspaceId });
+    }
   }
   return ok(resource);
 }
