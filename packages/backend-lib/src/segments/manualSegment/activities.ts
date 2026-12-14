@@ -4,6 +4,7 @@ import { getNewManualSegmentVersion } from "isomorphic-lib/src/segments";
 import {
   BatchItem,
   EventType,
+  FeatureNamesEnum,
   InternalEventType,
   ManualSegmentNode,
   SavedSegmentResource,
@@ -19,6 +20,7 @@ import { enqueueRecompute } from "../../computedProperties/computePropertiesWork
 import config from "../../config";
 import { db } from "../../db";
 import * as schema from "../../db/schema";
+import { getFeature } from "../../features";
 import { findAllIntegrationResources } from "../../integrations";
 import { findRunningJourneys, getSubscribedSegments } from "../../journeys";
 import logger from "../../logger";
@@ -74,12 +76,22 @@ async function computePropertiesForManualSegment({
   segment: SavedSegmentResource;
   now: number;
 }) {
-  // Enqueue a follow-up full workspace recompute through the queue workflow
-  const { workflowClient } = getContext();
-  await enqueueRecompute({
-    items: [{ id: workspaceId }],
-    client: workflowClient,
+  // Enqueue a follow-up full workspace recompute through the queue workflow.
+  // The queue workflow only exists when global computed properties are
+  // enabled. Otherwise the per-workspace compute properties workflow picks up
+  // the change on its next polling period, and the targeted recompute below
+  // already covers this segment and its subscribers.
+  const useGlobal = await getFeature({
+    workspaceId,
+    name: FeatureNamesEnum.ComputePropertiesGlobal,
   });
+  if (useGlobal) {
+    const { workflowClient } = getContext();
+    await enqueueRecompute({
+      items: [{ id: workspaceId }],
+      client: workflowClient,
+    });
+  }
 
   // Gather dependencies for targeted recompute: subscribed journeys, integrations, and core user properties
   const [journeys, integrations, userProperties] = await Promise.all([
