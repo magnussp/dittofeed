@@ -282,7 +282,7 @@ export default async function segmentsController(fastify: FastifyInstance) {
         // TODO upload files to S3 and use a presigned URL
         tags: ["Segments"],
         description:
-          "Upload a CSV file to add or remove users from a manual segment.",
+          "Upload a CSV file to add or remove users from a manual segment. Responds with 202 once the update is queued; poll /manual-segment/status for progress.",
         headers: ManualSegmentUploadCsvHeaders,
       },
     },
@@ -439,15 +439,18 @@ export default async function segmentsController(fastify: FastifyInstance) {
         };
         await submitBatchWithTriggers(data);
       }
+      // Processing a large file takes minutes, longer than load balancers
+      // keep a request open, so respond once the workflow has the operation.
+      // Progress is reported by GET /manual-segment/status.
       await updateManualSegmentUsers({
         workspaceId,
         segmentId,
         userIds,
-        sync: true,
+        sync: false,
         append,
       });
 
-      const response = await reply.status(200).send();
+      const response = await reply.status(202).send();
       return response;
     },
   );

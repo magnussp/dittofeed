@@ -1,6 +1,7 @@
 import { CalendarDate, Time } from "@internationalized/date";
 import { AddCircleOutlineOutlined, Delete } from "@mui/icons-material";
 import {
+  Alert,
   Autocomplete,
   Box,
   Button,
@@ -9,6 +10,7 @@ import {
   FormControlLabel,
   IconButton,
   InputLabel,
+  LinearProgress,
   MenuItem,
   Popover,
   Select,
@@ -20,6 +22,7 @@ import {
   Typography,
   useTheme,
 } from "@mui/material";
+import { useQueryClient } from "@tanstack/react-query";
 import { formatInTimeZone } from "date-fns-tz";
 import { Draft } from "immer";
 import { isEmailEvent } from "isomorphic-lib/src/email";
@@ -41,6 +44,8 @@ import {
   KeyedPerformedSegmentNode,
   LastPerformedSegmentNode,
   ManualSegmentNode,
+  ManualSegmentProgress,
+  ManualSegmentProgressStatusEnum,
   PerformedSegmentNode,
   RandomBucketSegmentNode,
   RelationalOperators,
@@ -82,8 +87,15 @@ import { v4 as uuid } from "uuid";
 import { useAppStorePick } from "../../lib/appStore";
 import { toCalendarDate } from "../../lib/dates";
 import { GroupedOption } from "../../lib/types";
+import {
+  MANUAL_SEGMENT_STATUS_QUERY_KEY,
+  useManualSegmentStatusQuery,
+} from "../../lib/useManualSegmentStatusQuery";
 import { useSegmentQuery } from "../../lib/useSegmentQuery";
+import { SEGMENTS_QUERY_KEY } from "../../lib/useSegmentsQuery";
 import { useUploadCsvMutation } from "../../lib/useUploadCsvMutation";
+import { USERS_COUNT_QUERY_KEY } from "../../lib/useUsersCountQuery";
+import { USERS_QUERY_KEY } from "../../lib/useUsersQuery";
 import { Calendar } from "../calendar";
 import { CsvUploader } from "../csvUploader";
 import DurationSelect from "../durationSelect";
@@ -2710,27 +2722,152 @@ function IncludesSelect({ node }: { node: IncludesSegmentNode }) {
   );
 }
 
+const MANUAL_SEGMENT_STATUS_POLL_MS = 2000;
+
+function formatCount(count: number): string {
+  return count.toLocaleString();
+}
+
+function ManualSegmentProgressView({
+  operation,
+}: {
+  operation: ManualSegmentProgress;
+}) {
+  const { operationType, total, processed, queued } = operation;
+  // Appends report progress per chunk. Replaces and clears run as a single
+  // activity, so only their size is known until they finish.
+  const percent =
+    operationType === "Append" &&
+    total !== undefined &&
+    total > 0 &&
+    processed !== undefined
+      ? Math.min(100, (processed / total) * 100)
+      : null;
+
+  let label: string;
+  if (percent !== null && total !== undefined && processed !== undefined) {
+    label = `Adding users: ${formatCount(processed)} / ${formatCount(total)}`;
+  } else if (operationType === "Replace" && total !== undefined) {
+    label = `Replacing segment with ${formatCount(total)} users…`;
+  } else if (operationType === "Clear") {
+    label = "Clearing segment…";
+  } else {
+    label = "Processing upload…";
+  }
+
+  return (
+    <Stack spacing={1}>
+      {percent !== null ? (
+        <LinearProgress variant="determinate" value={percent} />
+      ) : (
+        <LinearProgress variant="indeterminate" />
+      )}
+      <Typography variant="body2">{label}</Typography>
+      {queued ? (
+        <Typography variant="caption">
+          {queued === 1
+            ? "1 more upload queued"
+            : `${queued} more uploads queued`}
+        </Typography>
+      ) : null}
+    </Stack>
+  );
+}
+
+interface WatchedManualSegmentUpload {
+  append: boolean;
+  startedAt: number;
+}
+
+interface CompletedManualSegmentUpload {
+  append: boolean;
+  total: number | null;
+}
+
 function ManualNodeComponent({ node: _node }: { node: ManualSegmentNode }) {
   const { state } = useSegmentEditorContext();
   const { disabled } = state;
+  const segmentId = state.editedSegment.id;
   const { workspace } = useAppStorePick(["workspace"]);
+  const queryClient = useQueryClient();
   const { mutateAsync, isPending: isUploading } = useUploadCsvMutation();
   const [append, setAppend] = useState(false);
+  // An upload made from this page, so its completion can be confirmed.
+  const [watchedUpload, setWatchedUpload] =
+    useState<WatchedManualSegmentUpload | null>(null);
+  const [completedUpload, setCompletedUpload] =
+    useState<CompletedManualSegmentUpload | null>(null);
+  const lastTotalRef = useRef<number | null>(null);
+
+  const statusQuery = useManualSegmentStatusQuery(segmentId, {
+    refetchInterval: (query) =>
+      query.state.data?.operation?.status ===
+      ManualSegmentProgressStatusEnum.Running
+        ? MANUAL_SEGMENT_STATUS_POLL_MS
+        : false,
+  });
+  const operation = statusQuery.data?.operation;
+  const isProcessing =
+    operation?.status === ManualSegmentProgressStatusEnum.Running;
+
+  if (isProcessing && operation.total !== undefined) {
+    lastTotalRef.current = operation.total;
+  }
+
+  useEffect(() => {
+    // Only trust status fetched after the upload was accepted.
+    if (
+      !watchedUpload ||
+      !operation ||
+      statusQuery.dataUpdatedAt < watchedUpload.startedAt ||
+      operation.status === ManualSegmentProgressStatusEnum.Running
+    ) {
+      return;
+    }
+    if (operation.status === ManualSegmentProgressStatusEnum.Completed) {
+      setCompletedUpload({
+        append: watchedUpload.append,
+        total: lastTotalRef.current,
+      });
+    }
+    setWatchedUpload(null);
+    queryClient.invalidateQueries({ queryKey: [SEGMENTS_QUERY_KEY] });
+    queryClient.invalidateQueries({ queryKey: [USERS_QUERY_KEY] });
+    queryClient.invalidateQueries({ queryKey: [USERS_COUNT_QUERY_KEY] });
+  }, [watchedUpload, operation, statusQuery.dataUpdatedAt, queryClient]);
 
   const handleSubmit = useCallback(
     async ({ data }: { data: FormData }) => {
       if (workspace.type !== CompletionStatus.Successful) {
         return;
       }
-      // TODO handle error and success states from mutateAsync
       await mutateAsync({
-        segmentId: state.editedSegment.id,
+        segmentId,
         data,
         append,
       });
+      // The API responds once the update is queued. Poll for its progress.
+      lastTotalRef.current = null;
+      setCompletedUpload(null);
+      setWatchedUpload({ append, startedAt: Date.now() });
+      await queryClient.invalidateQueries({
+        queryKey: [MANUAL_SEGMENT_STATUS_QUERY_KEY],
+      });
     },
-    [workspace, state.editedSegment.id, mutateAsync, append],
+    [workspace, segmentId, mutateAsync, append, queryClient],
   );
+
+  let completedMessage: string | null = null;
+  if (completedUpload) {
+    if (completedUpload.total === null) {
+      completedMessage = "Upload processed.";
+    } else if (completedUpload.append) {
+      completedMessage = `Added ${formatCount(completedUpload.total)} users to the segment.`;
+    } else {
+      completedMessage = `Replaced the segment with ${formatCount(completedUpload.total)} users.`;
+    }
+  }
+
   return (
     <Stack direction="column" spacing={3}>
       <SubtleHeader>Upload CSV for Manual Segment</SubtleHeader>
@@ -2739,17 +2876,30 @@ function ManualNodeComponent({ node: _node }: { node: ManualSegmentNode }) {
           <Checkbox
             checked={append}
             onChange={(e) => setAppend(e.target.checked)}
-            disabled={disabled || isUploading}
+            disabled={disabled || isUploading || isProcessing}
           />
         }
         label="Append entries (unchecked replaces existing users)"
       />
       <CsvUploader
-        disabled={disabled || isUploading}
+        disabled={disabled || isUploading || isProcessing}
         submit={handleSubmit}
-        successMessage="Uploaded CSV to manual segment"
+        successMessage="Uploaded CSV, processing users"
         errorMessage="API Error: Failed upload CSV to manual segment"
       />
+      {isProcessing ? (
+        <ManualSegmentProgressView operation={operation} />
+      ) : null}
+      {operation?.status === ManualSegmentProgressStatusEnum.Failed ? (
+        <Alert severity="error">
+          The last upload failed: {operation.error ?? "unknown error"}
+        </Alert>
+      ) : null}
+      {completedMessage ? (
+        <Alert severity="success" onClose={() => setCompletedUpload(null)}>
+          {completedMessage}
+        </Alert>
+      ) : null}
     </Stack>
   );
 }

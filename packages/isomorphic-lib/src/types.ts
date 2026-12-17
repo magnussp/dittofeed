@@ -6228,8 +6228,43 @@ export type GetManualSegmentStatusRequest = Static<
   typeof GetManualSegmentStatusRequest
 >;
 
+export const ManualSegmentProgressStatusEnum = {
+  Running: "Running",
+  Completed: "Completed",
+  Failed: "Failed",
+} as const;
+
+export const ManualSegmentProgressStatus = Type.KeyOf(
+  Type.Const(ManualSegmentProgressStatusEnum),
+);
+
+export type ManualSegmentProgressStatus = Static<
+  typeof ManualSegmentProgressStatus
+>;
+
+// Progress of the latest manual segment workflow run (CSV upload, update or
+// clear). total and processed count user ids. Runs started before progress
+// tracking existed report status only.
+export const ManualSegmentProgress = Type.Object({
+  status: ManualSegmentProgressStatus,
+  operationType: Type.Optional(
+    Type.Union([
+      Type.Literal("Append"),
+      Type.Literal("Replace"),
+      Type.Literal("Clear"),
+    ]),
+  ),
+  total: Type.Optional(Type.Number()),
+  processed: Type.Optional(Type.Number()),
+  queued: Type.Optional(Type.Number()),
+  error: Type.Optional(Type.String()),
+});
+
+export type ManualSegmentProgress = Static<typeof ManualSegmentProgress>;
+
 export const GetManualSegmentStatusResponse = Type.Object({
   lastComputedAt: Nullable(Type.String()),
+  operation: Type.Optional(ManualSegmentProgress),
 });
 
 export type GetManualSegmentStatusResponse = Static<

@@ -29,6 +29,7 @@ import { getUsers } from "../users";
 import { createWorkspace } from "../workspaces/createWorkspace";
 import {
   enqueueManualSegmentOperation,
+  getManualSegmentProgressQuery,
   ManualSegmentOperationTypeEnum,
   manualSegmentWorkflow,
 } from "./manualSegmentWorkflow";
@@ -229,6 +230,9 @@ describe("ManualSegmentsWorkflow", () => {
         users2,
         "should have the correct number of users after the replace operation",
       ).toHaveLength(3);
+      // Manual segment versions have second resolution. Without this the clear
+      // can get the replace's version and keep its users.
+      await testEnv.sleep(1000);
 
       // Ensure queue workflow is running before clear operation
       await startQueueWorkflow({ client: testEnv.client.workflow });
@@ -308,7 +312,16 @@ describe("ManualSegmentsWorkflow", () => {
           ],
         },
       );
-      await appendHandle.result();
+      const appendResult = await appendHandle.result();
+      expect(appendResult.failed).toBe(false);
+      expect(await appendHandle.query(getManualSegmentProgressQuery)).toEqual({
+        operationType: ManualSegmentOperationTypeEnum.Append,
+        total: 3,
+        processed: 3,
+        queued: 0,
+        done: true,
+        failed: false,
+      });
 
       const { users } = unwrap(
         await getUsers({
@@ -346,6 +359,14 @@ describe("ManualSegmentsWorkflow", () => {
         },
       );
       await replaceHandle.result();
+      expect(await replaceHandle.query(getManualSegmentProgressQuery)).toEqual({
+        operationType: ManualSegmentOperationTypeEnum.Replace,
+        total: 1,
+        processed: 1,
+        queued: 0,
+        done: true,
+        failed: false,
+      });
 
       const { users: replacedUsers } = unwrap(
         await getUsers({
@@ -354,6 +375,40 @@ describe("ManualSegmentsWorkflow", () => {
         }),
       );
       expect(replacedUsers).toEqual([expect.objectContaining({ id: "4" })]);
+    });
+
+    it("should report failure when an operation can't be applied", async () => {
+      // No segment with this id exists, so the replace activity returns false.
+      const handle = await testEnv.client.workflow.signalWithStart(
+        manualSegmentWorkflow,
+        {
+          workflowId: "workflow-missing-segment",
+          taskQueue: "default",
+          signal: enqueueManualSegmentOperation,
+          args: [
+            {
+              workspaceId: workspace.id,
+              segmentId: randomUUID(),
+            },
+          ],
+          signalArgs: [
+            {
+              type: ManualSegmentOperationTypeEnum.Replace,
+              userIds: ["1", "2"],
+            },
+          ],
+        },
+      );
+      const result = await handle.result();
+      expect(result.failed).toBe(true);
+      expect(await handle.query(getManualSegmentProgressQuery)).toEqual({
+        operationType: ManualSegmentOperationTypeEnum.Replace,
+        total: 2,
+        processed: 0,
+        queued: 0,
+        done: true,
+        failed: true,
+      });
     });
   });
 });
