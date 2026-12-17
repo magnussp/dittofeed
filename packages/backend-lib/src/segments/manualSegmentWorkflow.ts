@@ -62,6 +62,25 @@ export const enqueueManualSegmentOperation = wf.defineSignal<
   [ManualSegmentOperation]
 >("EnqueueManualSegmentOperation");
 
+export interface ManualSegmentWorkflowProgress {
+  // The operation being processed, or the last one processed.
+  operationType: ManualSegmentOperationType | null;
+  // Number of users in the operation, after deduplication for appends.
+  total: number;
+  // Number of users written so far. Appends advance per chunk, replaces and
+  // clears jump to total when they finish.
+  processed: number;
+  // Operations waiting behind the current one.
+  queued: number;
+  // True when no operation is in flight and the queue is empty.
+  done: boolean;
+  // True when an activity reported failure and processing stopped.
+  failed: boolean;
+}
+
+export const getManualSegmentProgressQuery =
+  wf.defineQuery<ManualSegmentWorkflowProgress>("GetManualSegmentProgress");
+
 const USER_ID_CHUNK_SIZE = 100;
 
 export async function manualSegmentWorkflow({
@@ -69,9 +88,18 @@ export async function manualSegmentWorkflow({
   segmentId,
 }: ManualSegmentWorkflowParams): Promise<{
   lastProcessedAt: string;
+  // Absent on runs recorded before it existed.
+  failed?: boolean;
 }> {
   let lastProcessedAt = 0;
   const queue: ManualSegmentOperation[] = [];
+  // Progress state is only read by the query handler. Updating it adds no
+  // commands, so it is safe for histories recorded before it existed.
+  let operationType: ManualSegmentOperationType | null = null;
+  let total = 0;
+  let processed = 0;
+  let inFlight = false;
+  let failed = false;
 
   wf.setHandler(enqueueManualSegmentOperation, (operation) => {
     logger.info("Received signal to enqueue manual segment operation", {
@@ -81,6 +109,15 @@ export async function manualSegmentWorkflow({
     });
     queue.push(operation);
   });
+
+  wf.setHandler(getManualSegmentProgressQuery, () => ({
+    operationType,
+    total,
+    processed,
+    queued: queue.length,
+    done: !inFlight && queue.length === 0,
+    failed,
+  }));
 
   await wf.condition(() => queue.length > 0);
 
@@ -101,6 +138,13 @@ export async function manualSegmentWorkflow({
     });
 
     const currentTime = Date.now();
+    operationType = currentOperation.type;
+    total =
+      currentOperation.type === ManualSegmentOperationTypeEnum.Clear
+        ? 0
+        : currentOperation.userIds.length;
+    processed = 0;
+    inFlight = true;
 
     switch (currentOperation.type) {
       case ManualSegmentOperationTypeEnum.Replace: {
@@ -116,8 +160,12 @@ export async function manualSegmentWorkflow({
             segmentId,
             currentOperation,
           });
+          failed = true;
+          inFlight = false;
           break mainLoop;
         }
+        processed = total;
+        inFlight = false;
         lastProcessedAt = currentTime;
         logger.info("Replace operation completed.", {
           workspaceId,
@@ -147,6 +195,7 @@ export async function manualSegmentWorkflow({
         }
 
         const uniqueUserIds = Array.from(new Set(userIdsToProcess));
+        total = uniqueUserIds.length;
 
         if (uniqueUserIds.length > 0) {
           logger.info("Appending unique user IDs.", {
@@ -173,8 +222,11 @@ export async function manualSegmentWorkflow({
                 segmentId,
                 currentOperation,
               });
+              failed = true;
+              inFlight = false;
               break mainLoop;
             }
+            processed += chunk.length;
           }
         } else {
           logger.info(
@@ -182,6 +234,7 @@ export async function manualSegmentWorkflow({
             { workspaceId, segmentId },
           );
         }
+        inFlight = false;
         lastProcessedAt = currentTime;
         logger.info("Append operation completed.", {
           workspaceId,
@@ -202,8 +255,11 @@ export async function manualSegmentWorkflow({
             segmentId,
             currentOperation,
           });
+          failed = true;
+          inFlight = false;
           break mainLoop;
         }
+        inFlight = false;
         lastProcessedAt = currentTime;
         logger.info("Clear operation completed.", {
           workspaceId,
@@ -218,8 +274,10 @@ export async function manualSegmentWorkflow({
           segmentId,
           currentOperation,
         });
+        failed = true;
+        inFlight = false;
         break mainLoop;
     }
   }
-  return { lastProcessedAt: new Date(lastProcessedAt).toISOString() };
+  return { lastProcessedAt: new Date(lastProcessedAt).toISOString(), failed };
 }
